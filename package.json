@@ -1,0 +1,10 @@
+{
+  "name": "splus",
+  "version": "1.0.0",
+  "description": "کتابخانه‌ی سبک سروش پلاس (Splus) برای Node.js",
+  "type": "module",
+  "main": "splus.js",
+  "exports": "./splus.js",
+  "engines": { "node": ">=18" },
+  "repository": { "type": "git", "url": "git+https://github.com/alishirgol/splus.git" }
+}
