@@ -5,6 +5,11 @@
   "type": "module",
   "main": "splus.js",
   "exports": "./splus.js",
-  "engines": { "node": ">=18" },
-  "repository": { "type": "git", "url": "git+https://github.com/alishirgol/splus.git" }
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alishirgol/splusjs.git"
+  }
 }
