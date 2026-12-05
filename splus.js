@@ -1455,8 +1455,6 @@ export class Bot {
     return this.answerCallbackQuery(id, options);
   }
 
-  // ----- files --------------------------------------------------------------
-
   getFile(fileId) {
     return this.call('getFile', { file_id: fileId });
   }
