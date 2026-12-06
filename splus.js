@@ -36,6 +36,12 @@ export const isNotModified = (err) =>
 
 export const idString = (v) => (v === undefined || v === null ? '' : String(v));
 
+const RETRY_SAFE_METHODS = new Set([
+  'getme', 'getupdates', 'getfile', 'getchat', 'getchatmember',
+  'getchatadministrators', 'getuserprofilephotos', 'getwebhookinfo',
+  'getmycommands', 'getstickerset', 'getchatmemberscount',
+]);
+
 const BIG_ID_PARSE = /("[A-Za-z_]*id"\s*:\s*)(-?\d{16,})(?=\s*[,}\]])/g;
 const BIG_ID_STRINGIFY = /("[A-Za-z_]*id"\s*:\s*)"(-?\d{16,})"/g;
 
@@ -44,7 +50,10 @@ function parseJSON(text) {
 }
 
 function stringifyJSON(value) {
-  return JSON.stringify(value).replace(BIG_ID_STRINGIFY, '$1$2');
+  // JSON.stringify cannot serialize BigInt; IDs are restored as JSON numbers below.
+  return JSON.stringify(value, (_key, item) =>
+    typeof item === 'bigint' ? item.toString() : item,
+  ).replace(BIG_ID_STRINGIFY, '$1$2');
 }
 
 function clean(params) {
@@ -105,33 +114,67 @@ class Spacer {
 }
 
 class Shard {
-  constructor(handler, limit) {
+  constructor(handler, limit, onError = () => {}) {
     this.handler = handler;
-    this.limit = limit;
+    this.limit = Math.max(1, limit);
+    this.onError = onError;
     this.queue = [];
     this.running = false;
+    this.closed = false;
     this.spaceWaiters = [];
+    this.idleWaiters = [];
   }
 
   async push(update) {
-    while (this.queue.length >= this.limit) {
+    while (this.queue.length >= this.limit && !this.closed) {
       await new Promise((resolve) => this.spaceWaiters.push(resolve));
     }
+    if (this.closed) return false;
+
     this.queue.push(update);
-    if (!this.running) this.#run();
+    if (!this.running) void this.#run();
+    return true;
   }
 
   async #run() {
+    if (this.running) return;
     this.running = true;
-    while (this.queue.length) {
-      const update = this.queue.shift();
-      const waiter = this.spaceWaiters.shift();
-      if (waiter) waiter();
-      try {
-        await this.handler(update);
-      } catch {}
+
+    try {
+      while (this.queue.length) {
+        const update = this.queue.shift();
+        this.spaceWaiters.shift()?.();
+        try {
+          await this.handler(update);
+        } catch (error) {
+          try {
+            this.onError(error, update);
+          } catch (loggingError) {
+            console.error('Splus worker error:', error, 'Logging error:', loggingError);
+          }
+        }
+      }
+    } finally {
+      this.running = false;
+      if (this.queue.length && !this.closed) void this.#run();
+      if (!this.busy()) {
+        for (const resolve of this.idleWaiters.splice(0)) resolve();
+      }
     }
-    this.running = false;
+  }
+
+  close() {
+    this.closed = true;
+    for (const resolve of this.spaceWaiters.splice(0)) resolve();
+    if (this.queue.length && !this.running) void this.#run();
+    if (!this.busy()) {
+      for (const resolve of this.idleWaiters.splice(0)) resolve();
+    }
+  }
+
+  waitForIdle() {
+    if (!this.busy()) return Promise.resolve();
+    return new Promise((resolve) => this.idleWaiters.push(resolve));
   }
 
   busy() {
@@ -142,23 +185,41 @@ class Shard {
 class Pool {
   constructor(bot) {
     this.bot = bot;
-    const n = bot.workers > 0 ? bot.workers : 8;
-    const q = bot.queueSize > 0 ? bot.queueSize : 64;
-    this.shards = Array.from({ length: n }, () => new Shard((u) => bot._processUpdate(u), q));
+    this.closed = false;
+    const n = Math.max(1, bot.workers > 0 ? Math.floor(bot.workers) : 8);
+    const q = Math.max(1, bot.queueSize > 0 ? Math.floor(bot.queueSize) : 64);
+    this.shards = Array.from(
+      { length: n },
+      () => new Shard((u) => bot._processUpdate(u), q, (err) => bot._log(`worker error: ${err?.stack || err}`)),
+    );
   }
 
   async submit(update) {
-    if (this.bot._tryWaiter(update)) return;
+    if (this.closed) return false;
+    if (this.bot._tryWaiter(update)) return true;
     const key = updateChatKey(update);
     const hash = crypto.createHash('md5').update(key).digest().readUInt32BE(0);
-    await this.shards[hash % this.shards.length].push(update);
+    return this.shards[hash % this.shards.length].push(update);
   }
 
-  async stop(timeoutMs) {
-    const deadline = Date.now() + timeoutMs;
-    while (this.shards.some((s) => s.busy()) && Date.now() < deadline) {
-      await sleep(25);
+  async stop(timeoutMs = 10000) {
+    if (!this.closed) {
+      this.closed = true;
+      for (const shard of this.shards) shard.close();
     }
+
+    const drain = Promise.all(this.shards.map((shard) => shard.waitForIdle()));
+    if (!(timeoutMs > 0)) return drain;
+
+    let timer;
+    await Promise.race([
+      drain,
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -198,6 +259,10 @@ async function toBlob(file, field) {
     data = Buffer.concat(chunks);
   } else {
     throw new Error(`unsupported file source for "${field}"`);
+  }
+
+  if (data.byteLength === 0) {
+    throw new Error(`file source for \"${field}\" is empty`);
   }
 
   return { blob: new Blob([data]), name: name || field };
@@ -525,10 +590,8 @@ export class Ctx {
     return this.bot.typing(this.chatId).catch(() => {});
   }
 
-  async ask(prompt, timeoutMs = 0) {
-    await this.send(prompt);
-    const msg = await this.bot.waitForMessage(this.chatId, this.userId, timeoutMs);
-    return message.content(msg);
+  ask(prompt, timeoutMs = 0) {
+    return this.bot.ask(this.chatId, this.userId, prompt, timeoutMs);
   }
 }
 
@@ -592,8 +655,16 @@ export class Bot {
   }
 
   _log(msg) {
-    if (!this.logger) return;
-    (typeof this.logger === 'function' ? this.logger : (m) => this.logger.log(m))(msg);
+    const safe = this._redact(msg);
+    if (!this.logger) {
+      console.error(safe);
+      return;
+    }
+    (typeof this.logger === 'function' ? this.logger : (m) => this.logger.log(m))(safe);
+  }
+
+  _isRetrySafe(method) {
+    return RETRY_SAFE_METHODS.has(String(method).toLowerCase());
   }
 
   _debug(msg) {
@@ -691,6 +762,8 @@ export class Bot {
       headers['Content-Type'] = 'application/json';
     }
 
+    const retrySafe = this._isRetrySafe(method);
+
     for (let attempt = 0; ; attempt++) {
       let failure = null;
       let retryIn = 0;
@@ -701,7 +774,7 @@ export class Bot {
       } catch (err) {
         if (signal?.aborted || !err.network) throw err;
         failure = new SplusError(`network error: ${err.message}`);
-        if (!err.transient) throw failure;
+        if (!err.transient || !retrySafe) throw failure;
         retryIn = backoff(attempt);
       }
 
@@ -710,9 +783,15 @@ export class Bot {
         if (!parsed.error) return parsed.value;
 
         failure = parsed.error;
-        if (failure.code === 429 && failure.retryAfter > 0) retryIn = failure.retryAfter * 1000 + 500;
-        else if (failure.code >= 500) retryIn = backoff(attempt);
-        else throw failure;
+        if (failure.code === 429) {
+          retryIn = failure.retryAfter > 0
+            ? failure.retryAfter * 1000 + 500
+            : backoff(attempt);
+        } else if (failure.code >= 500 && retrySafe) {
+          retryIn = backoff(attempt);
+        } else {
+          throw failure;
+        }
       }
 
       if (attempt >= this.retries || retryIn > 60000) throw failure;
@@ -733,7 +812,11 @@ export class Bot {
       };
     }
 
-    if (payload.ok) return { value: payload.result };
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return { error: new SplusError(`invalid response (HTTP ${status}): expected a JSON object`, status) };
+    }
+
+    if (payload.ok === true) return { value: payload.result };
 
     return {
       error: new SplusError(
@@ -864,7 +947,10 @@ export class Bot {
       if (this._onError) {
         try {
           await this._onError(c, err);
-        } catch {}
+        } catch (handlerError) {
+          this._log(`error handler failed: ${handlerError?.stack || handlerError}`);
+          this._log(`original handler error: ${err?.stack || err}`);
+        }
       } else {
         this._log(`handler error: ${err?.stack || err}`);
       }
@@ -886,35 +972,67 @@ export class Bot {
     return true;
   }
 
-  waitForMessage(chatId, userId, timeoutMs = 0) {
-    const key = `${idString(chatId)}|${idString(userId)}`;
-    if (this._waiters.has(key)) {
-      return Promise.reject(new Error('already waiting for a message from this user'));
+  _createWaiter(chatId, userId, timeoutMs = 0) {
+    if (chatId === undefined || chatId === null || chatId === '' ||
+        userId === undefined || userId === null || userId === '') {
+      throw new TypeError('chatId and userId are required');
     }
 
-    return new Promise((resolve, reject) => {
-      let timer = null;
-      const waiter = {
-        resolve: (m) => {
-          if (timer) clearTimeout(timer);
-          resolve(m);
-        },
-      };
-      this._waiters.set(key, waiter);
+    const key = `${idString(chatId)}|${idString(userId)}`;
+    if (this._waiters.has(key)) {
+      throw new Error('already waiting for a message from this user');
+    }
 
-      if (timeoutMs > 0) {
-        timer = setTimeout(() => {
-          if (this._waiters.get(key) === waiter) this._waiters.delete(key);
-          reject(new TimeoutError());
-        }, timeoutMs);
-      }
+    let resolvePromise;
+    let rejectPromise;
+    let timer = null;
+    let settled = false;
+    const promise = new Promise((resolve, reject) => {
+      resolvePromise = resolve;
+      rejectPromise = reject;
     });
+
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (this._waiters.get(key) === waiter) this._waiters.delete(key);
+      fn(value);
+    };
+
+    const waiter = {
+      resolve: (msg) => finish(resolvePromise, msg),
+      reject: (err) => finish(rejectPromise, err),
+    };
+    this._waiters.set(key, waiter);
+
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => waiter.reject(new TimeoutError()), timeoutMs);
+    }
+
+    return { promise, cancel: (error) => waiter.reject(error) };
+  }
+
+  waitForMessage(chatId, userId, timeoutMs = 0) {
+    try {
+      return this._createWaiter(chatId, userId, timeoutMs).promise;
+    } catch (error) {
+      return Promise.reject(error);
+    }
   }
 
   async ask(chatId, userId, prompt, timeoutMs = 0) {
-    await this.sendText(chatId, prompt);
-    const m = await this.waitForMessage(chatId, userId, timeoutMs);
-    return message.content(m);
+    const pending = this._createWaiter(chatId, userId, timeoutMs);
+    // Mark the promise handled if sending the prompt fails and we cancel the waiter.
+    pending.promise.catch(() => {});
+    try {
+      await this.sendText(chatId, prompt);
+    } catch (error) {
+      pending.cancel(error);
+      throw error;
+    }
+    const msg = await pending.promise;
+    return message.content(msg);
   }
 
   async processUpdate(update) {
@@ -926,7 +1044,16 @@ export class Bot {
     try {
       await fn();
     } catch (err) {
-      this._log(`handler error: ${err?.stack || err}`);
+      if (this._onError) {
+        try {
+          await this._onError(null, err);
+        } catch (handlerError) {
+          this._log(`error handler failed: ${handlerError?.stack || handlerError}`);
+          this._log(`original handler error: ${err?.stack || err}`);
+        }
+      } else {
+        this._log(`handler error: ${err?.stack || err}`);
+      }
     }
   }
 
@@ -1049,8 +1176,9 @@ export class Bot {
 
         for (const update of updates) {
           if (update.update_id < this._offset) continue;
+          const accepted = await pool.submit(update);
+          if (!accepted) break;
           this._offset = update.update_id + 1;
-          await pool.submit(update);
         }
       }
     } finally {
@@ -1140,8 +1268,13 @@ export class Bot {
             res.writeHead(400).end('invalid update');
             return;
           }
-          res.writeHead(200).end();
-          pool.submit(update).catch(() => {});
+          pool.submit(update).then((accepted) => {
+            if (res.writableEnded) return;
+            res.writeHead(accepted ? 200 : 503).end(accepted ? '' : 'shutting down');
+          }).catch((error) => {
+            this._log(`webhook queue error: ${error?.stack || error}`);
+            if (!res.writableEnded) res.writeHead(500).end('processing error');
+          });
         });
       };
 
